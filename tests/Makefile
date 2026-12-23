@@ -13,6 +13,7 @@ CFLAGS := -O1 -g -Wall -Wextra -Wno-unused-parameter \
 SRCS := test_main.c \
         $(SRC)/napt.c \
         $(SRC)/wifi_pick.c \
+        $(SRC)/bootcount.c \
         $(WG)/wireguard.c \
         $(WG)/crypto.c \
         $(WG)/crypto/refc/blake2s.c \

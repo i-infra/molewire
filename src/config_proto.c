@@ -182,6 +182,8 @@ void config_proto_dump(const cfg_io_t *io, const config_t *cfg) {
   }
   out(io, w->peer_public[0] ? "    wg peer:    set\n" : "    wg peer:    unset\n");
   out(io, w->psk[0] ? "    wg psk:     set\n" : "    wg psk:     off\n");
+  snprintf(line, sizeof(line), "    wg epoch:   %lu\n", (unsigned long)wg_boot_count());
+  out(io, line);
   if (w->endpoint[0]) {
     snprintf(line, sizeof(line), "    endpoint:   %s:%u\n", w->endpoint, w->endpoint_port);
   } else {

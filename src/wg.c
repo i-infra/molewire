@@ -14,7 +14,8 @@
 #include <pico/rand.h>
 #include <pico/stdlib.h>
 
-#include "ap.h"     // AP netif for the route hook's client isolation
+#include "ap.h"        // AP netif for the route hook's client isolation
+#include "bootcount.h" // power-loss-safe TAI64N boot counter
 #include "crypto.h" // wireguard_x25519 for on-device keypair generation
 #include "napt.h"   // station-edge NAT for exit mode
 #include "usb_net.h"
@@ -48,6 +49,14 @@ static enum { WG_UNCONFIGURED, WG_RESOLVING, WG_HANDSHAKING, WG_UP } wg_state;
 static ip_addr_t endpoint_addr;
 static bool endpoint_resolved;
 static uint32_t last_kick_ms;
+// Replay recovery: how long the tunnel has been down with the uplink up, and
+// when the boot counter was last bumped because of it.
+#define STALL_BUMP_AFTER_MS 30000u      // ~6 unanswered initiations
+#define STALL_BUMP_INTERVAL_MS 600000u  // then at most every 10 minutes
+static bool stalled;
+static uint32_t stall_since_ms;
+static bool bumped;
+static uint32_t last_bump_ms;
 static uint32_t last_resolve_ms;
 
 // Blackhole for forwarded packets that may not be routed yet (tunnel interface
@@ -115,33 +124,97 @@ uint16_t wg_path_mtu(void) { return wg_netif_added ? wg_netif.mtu : 0; }
 // counter provides the increase across reboots; uptime provides it within one
 // boot. Each boot gets a 2^25-second (~1 year) window, so the value from boot
 // N+1 always exceeds anything boot N could have produced.
-// Second-to-last sector: the last one is erased by the bootrom on every UF2
-// download (RP2350-E10) -- see the flash layout note in config.c.
-#define BOOTCOUNT_MAGIC 0x43424757u // "WGBC"
-#define BOOTCOUNT_FLASH_OFFSET (PICO_FLASH_SIZE_BYTES - 2 * FLASH_SECTOR_SIZE)
+//
+// The counter lives in two sectors (see bootcount.h) so a power cut during the
+// boot-time write can't reset it: the old erase-then-program single sector
+// came back blank after a badly timed unplug, restarting the count at 1 and
+// getting every handshake rejected as a replay.
+//   -2 sector: counter sector A (also where the old single record lived)
+//   -4 sector: counter sector B
+// Never the last sector: the bootrom erases it on every UF2 download
+// (RP2350-E10) -- see the flash layout note in config.c.
+#define BOOTCOUNT_OFFSET_A (PICO_FLASH_SIZE_BYTES - 2 * FLASH_SECTOR_SIZE)
+#define BOOTCOUNT_OFFSET_B (PICO_FLASH_SIZE_BYTES - 4 * FLASH_SECTOR_SIZE)
+_Static_assert(FLASH_SECTOR_SIZE == BOOTCOUNT_SECTOR_SIZE, "bootcount sector size");
+_Static_assert(FLASH_PAGE_SIZE == BOOTCOUNT_SLOT_SIZE, "bootcount slot size");
+
+// Jump taken when handshakes go unanswered for a while (see wg_poll). Large on
+// purpose: if the counter was reset, the server's last-seen value could be
+// hundreds of boots ahead, and there's room for ~65k such jumps.
+#define BOOTCOUNT_RECOVERY_STEP (1u << 16)
 
 static uint32_t boot_count;
 
-static void bootcount_flash_write(void *param) {
-  (void)param;
-  static uint32_t rec[2];
-  rec[0] = BOOTCOUNT_MAGIC;
-  rec[1] = boot_count;
-  flash_range_erase(BOOTCOUNT_FLASH_OFFSET, FLASH_SECTOR_SIZE);
-  flash_range_program(BOOTCOUNT_FLASH_OFFSET, (const uint8_t *)rec, sizeof(rec));
+static uint32_t bootcount_offset(int sector) {
+  return sector ? BOOTCOUNT_OFFSET_B : BOOTCOUNT_OFFSET_A;
 }
 
+typedef struct {
+  int sector;
+  uint32_t slot;
+  const uint8_t *data;
+} bc_op_t;
+
+static void bc_erase_cb(void *param) {
+  const bc_op_t *op = (const bc_op_t *)param;
+  flash_range_erase(bootcount_offset(op->sector), FLASH_SECTOR_SIZE);
+}
+
+static void bc_program_cb(void *param) {
+  const bc_op_t *op = (const bc_op_t *)param;
+  flash_range_program(bootcount_offset(op->sector) + op->slot * FLASH_PAGE_SIZE, op->data,
+                      FLASH_PAGE_SIZE);
+}
+
+static bool bc_erase(int sector, void *ctx) {
+  (void)ctx;
+  bc_op_t op = {sector, 0, NULL};
+  return flash_safe_execute(bc_erase_cb, &op, 1000) == PICO_OK;
+}
+
+static bool bc_program(int sector, uint32_t slot, const uint8_t data[BOOTCOUNT_SLOT_SIZE],
+                       void *ctx) {
+  (void)ctx;
+  bc_op_t op = {sector, slot, data};
+  return flash_safe_execute(bc_program_cb, &op, 1000) == PICO_OK;
+}
+
+static const bootcount_flash_t bc_flash = {
+    .sector = {(const uint8_t *)(XIP_BASE + BOOTCOUNT_OFFSET_A),
+               (const uint8_t *)(XIP_BASE + BOOTCOUNT_OFFSET_B)},
+    .erase = bc_erase,
+    .program = bc_program,
+    .ctx = NULL,
+};
+
 void wg_time_init(void) {
-  const uint32_t *rec = (const uint32_t *)(XIP_BASE + BOOTCOUNT_FLASH_OFFSET);
-  boot_count = (rec[0] == BOOTCOUNT_MAGIC) ? rec[1] + 1 : 1;
-  if (flash_safe_execute(bootcount_flash_write, NULL, 1000) != PICO_OK) {
+  bool ok;
+  boot_count = bootcount_advance(&bc_flash, 1, &ok);
+  if (!ok) {
     printf("wg: boot counter write failed\n");
   }
 }
 
+static void wg_time_bump(void) {
+  bool ok;
+  uint32_t before = boot_count;
+  uint32_t floor = (before > BOOTCOUNT_MAX - BOOTCOUNT_RECOVERY_STEP)
+                       ? BOOTCOUNT_MAX
+                       : before + BOOTCOUNT_RECOVERY_STEP;
+  uint32_t next = bootcount_advance(&bc_flash, BOOTCOUNT_RECOVERY_STEP, &ok);
+  boot_count = next > floor ? next : floor; // never below what this boot used
+  printf("wg: no handshake reply; boot counter %lu -> %lu%s\n", (unsigned long)before,
+         (unsigned long)boot_count, ok ? "" : " (flash write failed)");
+}
+
+uint32_t wg_boot_count(void) { return boot_count; }
+
 void wireguard_tai64n_now(uint8_t *output) {
+  // 64-bit uptime: wireguard_sys_now() is a 32-bit millisecond count that
+  // wraps after 49.7 days, which would step the timestamp backwards and get
+  // every handshake rejected as a replay until the next reboot.
+  uint64_t millis = time_us_64() / 1000u;
   // TAI64 label for the epoch, as used by the reference implementations.
-  uint64_t millis = wireguard_sys_now();
   uint64_t seconds = 0x400000000000000aULL + ((uint64_t)boot_count << 25) + millis / 1000u;
   uint32_t nanos = (uint32_t)(millis % 1000u) * 1000000u;
   for (int i = 0; i < 8; i++) {
@@ -413,6 +486,7 @@ void wg_poll(void) {
 
   // Nothing to do until the station is associated (outer packets need Wi-Fi).
   if (!sta_netif || !netif_is_link_up(sta_netif)) {
+    stalled = false; // no uplink: silence says nothing about the server
     return;
   }
 
@@ -422,6 +496,7 @@ void wg_poll(void) {
   }
 
   if (wg_state == WG_RESOLVING) {
+    stalled = false;
     if (!endpoint_resolved) {
       if (now - last_resolve_ms >= 15000u || last_resolve_ms == 0) {
         last_resolve_ms = now;
@@ -462,6 +537,28 @@ void wg_poll(void) {
     last_kick_ms = now;
   } else if (!up && now - last_kick_ms >= 10000u) {
     last_kick_ms = now;
+    cyw43_arch_lwip_begin();
+    wireguardif_connect(&wg_netif, wg_peer_idx);
+    cyw43_arch_lwip_end();
+  }
+
+  // Replay recovery. A server that has seen a later timestamp from this key
+  // (counter reset, clock went backwards) drops every initiation without a
+  // word, so the only symptom is silence. After a while of that with the
+  // uplink up, jump the counter well ahead. Harmless if the real cause is
+  // something else (server down, firewall): a higher timestamp is always
+  // acceptable, and the counter has room for tens of thousands of jumps.
+  if (up) {
+    stalled = false;
+  } else if (!stalled) {
+    stalled = true;
+    stall_since_ms = now;
+  } else if (now - stall_since_ms >= STALL_BUMP_AFTER_MS &&
+             (!bumped || now - last_bump_ms >= STALL_BUMP_INTERVAL_MS)) {
+    bumped = true;
+    last_bump_ms = now;
+    wg_time_bump();
+    last_kick_ms = now; // retry straight away with the new timestamp
     cyw43_arch_lwip_begin();
     wireguardif_connect(&wg_netif, wg_peer_idx);
     cyw43_arch_lwip_end();

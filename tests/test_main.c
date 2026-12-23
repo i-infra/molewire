@@ -22,6 +22,7 @@
 #include "crypto/refc/chacha20.h"
 #include "crypto/refc/chacha20poly1305.h"
 #include "crypto/refc/poly1305-donna.h"
+#include "bootcount.h"
 #include "napt.h"
 #include "wifi_pick.h"
 #include "wireguard.h"
@@ -777,6 +778,156 @@ static void test_napt(void) {
   check(entries == 0, "napt: reset clears the table");
 }
 
+// --- boot counter (power-loss safety) -------------------------------------------
+
+// RAM model of two NOR flash sectors: program can only clear bits, erase sets
+// everything to 0xFF. A power cut is injected by failing the Nth operation
+// partway through (some bytes done, the rest untouched) and every later one.
+typedef struct {
+  uint8_t mem[2][BOOTCOUNT_SECTOR_SIZE];
+  int ops_left; // -1: never fail
+  bool dead;
+  uint32_t rng;
+} fake_flash_t;
+
+static uint32_t ff_rand(fake_flash_t *ff) {
+  ff->rng = ff->rng * 1103515245u + 12345u;
+  return ff->rng >> 8;
+}
+
+static bool ff_cut_now(fake_flash_t *ff) {
+  if (ff->dead) {
+    return true;
+  }
+  if (ff->ops_left == 0) {
+    ff->dead = true;
+    return true;
+  }
+  if (ff->ops_left > 0) {
+    ff->ops_left--;
+  }
+  return false;
+}
+
+static bool ff_erase(int sector, void *ctx) {
+  fake_flash_t *ff = ctx;
+  bool was_dead = ff->dead;
+  if (ff_cut_now(ff)) {
+    if (!was_dead) { // torn erase: a random subset of bytes went to 0xFF
+      for (unsigned i = 0; i < BOOTCOUNT_SECTOR_SIZE; i++) {
+        if (ff_rand(ff) & 1) ff->mem[sector][i] = 0xFF;
+      }
+    }
+    return false;
+  }
+  memset(ff->mem[sector], 0xFF, BOOTCOUNT_SECTOR_SIZE);
+  return true;
+}
+
+static bool ff_program(int sector, uint32_t slot, const uint8_t data[BOOTCOUNT_SLOT_SIZE],
+                       void *ctx) {
+  fake_flash_t *ff = ctx;
+  uint8_t *dst = ff->mem[sector] + slot * BOOTCOUNT_SLOT_SIZE;
+  bool was_dead = ff->dead;
+  if (ff_cut_now(ff)) {
+    if (!was_dead) { // torn program: a random subset of bits got cleared
+      for (unsigned i = 0; i < BOOTCOUNT_SLOT_SIZE; i++) {
+        dst[i] &= data[i] | (uint8_t)ff_rand(ff);
+      }
+    }
+    return false;
+  }
+  for (unsigned i = 0; i < BOOTCOUNT_SLOT_SIZE; i++) dst[i] &= data[i]; // NOR
+  return true;
+}
+
+static bootcount_flash_t ff_view(fake_flash_t *ff) {
+  bootcount_flash_t f = {{ff->mem[0], ff->mem[1]}, ff_erase, ff_program, ff};
+  return f;
+}
+
+static void ff_init(fake_flash_t *ff, uint32_t seed) {
+  memset(ff->mem, 0xFF, sizeof(ff->mem));
+  ff->ops_left = -1;
+  ff->dead = false;
+  ff->rng = seed;
+}
+
+static void test_bootcount(void) {
+  static fake_flash_t ff;
+  bootcount_flash_t f;
+  bool ok;
+
+  // Fresh flash starts at 1.
+  ff_init(&ff, 1);
+  f = ff_view(&ff);
+  check(bootcount_read(&f) == 0, "bootcount: blank reads 0");
+  check(bootcount_advance(&f, 1, &ok) == 1 && ok, "bootcount: first boot is 1");
+  check(bootcount_read(&f) == 1, "bootcount: 1 persisted");
+
+  // Upgrade from the legacy single record {MAGIC, count} keeps the count.
+  ff_init(&ff, 2);
+  uint32_t legacy[2] = {0x43424757u, 41};
+  memcpy(ff.mem[0], legacy, sizeof(legacy));
+  f = ff_view(&ff);
+  check(bootcount_read(&f) == 41, "bootcount: legacy record read");
+  check(bootcount_advance(&f, 1, &ok) == 42 && ok, "bootcount: legacy upgraded to 42");
+  check(bootcount_read(&f) == 42, "bootcount: upgraded count persisted");
+
+  // As real legacy boards have it: the old 8-byte program filled the rest of
+  // the page from adjacent RAM, so the record is followed by zeros.
+  ff_init(&ff, 5);
+  uint32_t legacy_real[4] = {0x43424757u, 3, 0, 0};
+  memcpy(ff.mem[0], legacy_real, sizeof(legacy_real));
+  f = ff_view(&ff);
+  check(bootcount_read(&f) == 3, "bootcount: legacy record with zero tail read");
+  check(bootcount_advance(&f, 1, &ok) == 4 && ok, "bootcount: zero-tail legacy upgraded");
+
+  // Many boots: strictly increasing, crossing sector boundaries both ways.
+  ff_init(&ff, 3);
+  f = ff_view(&ff);
+  int mono = 1;
+  for (uint32_t i = 1; i <= 5 * BOOTCOUNT_SLOTS * 2 + 3; i++) {
+    if (bootcount_advance(&f, 1, &ok) != i || !ok || bootcount_read(&f) != i) mono = 0;
+  }
+  check(mono, "bootcount: 163 boots strictly increasing across sectors");
+
+  // Recovery step and saturation.
+  check(bootcount_advance(&f, 1u << 16, &ok) == 163 + (1u << 16), "bootcount: big step");
+  ff_init(&ff, 4);
+  f = ff_view(&ff);
+  bootcount_advance(&f, BOOTCOUNT_MAX - 2, &ok);
+  check(bootcount_advance(&f, 1u << 16, &ok) == BOOTCOUNT_MAX, "bootcount: saturates");
+  check(bootcount_read(&f) == BOOTCOUNT_MAX, "bootcount: saturated value persisted");
+
+  // Power cut at every possible operation, at every position in the sector
+  // cycle, many random tear patterns: the stored count never goes below the
+  // last value that was fully written, and the next boot still goes above it.
+  int never_lost = 1, recovers = 1, cases = 0;
+  for (uint32_t pre = 0; pre < 3 * BOOTCOUNT_SLOTS; pre++) {
+    for (int cut = 0; cut < 3; cut++) {
+      for (uint32_t seed = 0; seed < 8; seed++) {
+        ff_init(&ff, 1000 + pre * 31 + (uint32_t)cut * 7 + seed);
+        f = ff_view(&ff);
+        uint32_t committed = 0;
+        for (uint32_t i = 0; i < pre; i++) committed = bootcount_advance(&f, 1, &ok);
+        ff.ops_left = cut; // fail the cut-th flash op of the next boot
+        bootcount_advance(&f, 1, &ok);
+        if (ok) committed++; // that boot finished before the cut
+        ff.dead = false;
+        ff.ops_left = -1;
+        uint32_t after = bootcount_read(&f);
+        if (after < committed) never_lost = 0;
+        if (bootcount_advance(&f, 1, &ok) <= committed || !ok) recovers = 0;
+        cases++;
+      }
+    }
+  }
+  check(never_lost, "bootcount: power cut never loses the committed count");
+  check(recovers, "bootcount: next boot after a power cut exceeds it");
+  check(cases == 3 * (int)BOOTCOUNT_SLOTS * 3 * 8, "bootcount: fuzz ran every case");
+}
+
 int main(void) {
   test_anchors();
   test_blake2s();
@@ -787,6 +938,7 @@ int main(void) {
   test_handshake();
   test_wifi_pick();
   test_napt();
+  test_bootcount();
 
   printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

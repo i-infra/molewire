@@ -34,6 +34,10 @@ struct ip4_addr;
 // monotonic across reboots without NTP. Call once, early in main().
 void wg_time_init(void);
 
+// The current boot counter (the high part of the handshake timestamp). Jumps
+// by a large step if handshakes go unanswered; see wg_poll.
+uint32_t wg_boot_count(void);
+
 // Tear down any existing tunnel and, if the config is complete, bring up the
 // WireGuard netif and start connecting. Safe to call repeatedly (live apply).
 // sta is the Wi-Fi station netif the outer UDP is bound to.
